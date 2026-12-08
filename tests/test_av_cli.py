@@ -91,6 +91,66 @@ def test_av_ssh_list(tmp_path, monkeypatch, capsys):
     assert hosts["dev-box"]["pub_exists"] is False
 
 
+def test_av_ssh_list_include_dual_alias_circular_and_custom_pub(tmp_path, monkeypatch, capsys):
+    ssh_dir = tmp_path / ".ssh"
+    conf_d = ssh_dir / "config.d"
+    extra_d = ssh_dir / "extra.d"
+    pub_dir = ssh_dir / "pub"
+    conf_d.mkdir(parents=True)
+    extra_d.mkdir(parents=True)
+    pub_dir.mkdir(parents=True)
+
+    (pub_dir / "root_43.135.182.249.pub").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+    custom_pub = tmp_path / "custom_key.pub"
+    custom_pub.write_text("ssh-ed25519 BBBB\n", encoding="utf-8")
+
+    (ssh_dir / "config").write_text(
+        "Include ~/.ssh/config.d/*.conf\n"
+        "Include extra.d/*.conf\n\n"
+        "Host *\n"
+        "  IdentityFile ~/.ssh/pub/%r_%h.pub\n",
+        encoding="utf-8",
+    )
+    (conf_d / "02-second.conf").write_text(
+        "Host second-box\n"
+        "  HostName 10.0.0.2\n"
+        "  User admin\n"
+        "  IdentityFile ~/custom_key.pub\n",
+        encoding="utf-8",
+    )
+    (conf_d / "01-curtain.conf").write_text(
+        "Include ~/.ssh/config\n"
+        "Host curtain-tx 43.135.182.249\n"
+        "  HostName 43.135.182.249\n"
+        "  User root\n",
+        encoding="utf-8",
+    )
+    (extra_d / "01-extra.conf").write_text(
+        "Host extra-box\n"
+        "  HostName 10.0.0.9\n"
+        "  User deploy\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    rc = av_cli.main(["ssh-list", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    aliases_in_order = [h["alias"] for h in data["hosts"]]
+    assert aliases_in_order == ["curtain-tx", "second-box", "extra-box"]
+
+    curtain = data["hosts"][0]
+    assert curtain["alias"] == "curtain-tx"
+    assert curtain["aliases"] == ["curtain-tx", "43.135.182.249"]
+    assert curtain["pub_exists"] is True
+
+    second = data["hosts"][1]
+    assert second["pub_exists"] is True
+
+    extra = data["hosts"][2]
+    assert extra["pub_exists"] is False
+
+
 @pytest.mark.parametrize(
     "spec,expected",
     [

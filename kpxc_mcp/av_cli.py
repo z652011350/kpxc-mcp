@@ -1,6 +1,7 @@
 """Unified local `av` CLI for KeePassXC-backed credential workflows."""
 
 import argparse
+import glob
 import json
 import os
 import shlex
@@ -90,68 +91,122 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def _pub_exists(ssh_dir: Path, alias: str, user: str, hostname: str) -> bool:
-    """Check whether a matching .pub file exists in ~/.ssh/pub/."""
+def _expand_home(path_str: str) -> Path:
+    """Expand leading ~/ using Path.home() so tests monkeypatching Path.home work."""
+    if path_str == "~":
+        return Path.home()
+    if path_str.startswith("~/"):
+        return Path.home() / path_str[2:]
+    return Path(path_str)
+
+
+def _pub_exists(ssh_dir: Path, alias: str, user: str, hostname: str, identity_file: str = "") -> bool:
+    """Check whether a matching .pub file exists in ~/.ssh/pub/ or IdentityFile."""
     pub_dir = ssh_dir / "pub"
     if (pub_dir / f"{alias}.pub").is_file():
         return True
     if user and hostname and (pub_dir / f"{user}_{hostname}.pub").is_file():
         return True
+    if identity_file and identity_file.endswith(".pub"):
+        id_path = _expand_home(identity_file)
+        if not id_path.is_absolute():
+            id_path = ssh_dir / id_path
+        if id_path.is_file():
+            return True
     return False
 
 
+def _expand_include_patterns(raw_val: str, base: Path) -> list[Path]:
+    """Expand Include patterns relative to base in deterministic sorted order."""
+    try:
+        patterns = shlex.split(raw_val)
+    except ValueError:
+        patterns = raw_val.split()
+    matched: list[Path] = []
+    for pat in patterns:
+        p = _expand_home(pat)
+        if not p.is_absolute():
+            p = base / p
+        for hit in sorted(glob.glob(str(p))):
+            hp = Path(hit)
+            if hp.is_file():
+                matched.append(hp)
+    return matched
+
+
 def parse_ssh_config(ssh_dir: Path | None = None) -> list[dict[str, object]]:
-    """Read-only parser of ~/.ssh/config + ~/.ssh/pub/*.pub."""
+    """Read-only parser of ~/.ssh/config (+ Include) and ~/.ssh/pub/*.pub."""
     base = ssh_dir or (Path.home() / ".ssh")
     config_path = base / "config"
     if not config_path.is_file():
         return []
 
     hosts: list[dict[str, object]] = []
-    current: dict[str, object] | None = None
+    visited: set[Path] = set()
 
-    for raw_line in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        key, val = parts[0].lower(), parts[1].strip()
+    def _parse_file(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in visited or not path.is_file():
+            return
+        visited.add(resolved)
 
-        if key == "host":
-            if current is not None:
-                hosts.append(current)
-            aliases = [a for a in val.split() if a != "*"]
-            if not aliases:
-                current = None
+        current: dict[str, object] | None = None
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
                 continue
-            current = {
-                "alias": aliases[0],
-                "aliases": aliases,
-                "hostname": "",
-                "user": "",
-                "port": 22,
-                "identity_file": "",
-            }
-        elif current is not None:
-            if key == "hostname":
-                current["hostname"] = val
-            elif key == "user":
-                current["user"] = val
-            elif key == "port":
-                try:
-                    current["port"] = int(val)
-                except ValueError:
-                    current["port"] = val
-            elif key == "identityfile":
-                current["identity_file"] = val
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            key, val = parts[0].lower(), parts[1].strip()
 
-    if current is not None:
-        hosts.append(current)
+            if key == "include":
+                if current is not None:
+                    hosts.append(current)
+                    current = None
+                for inc_path in _expand_include_patterns(val, base):
+                    _parse_file(inc_path)
+            elif key == "host":
+                if current is not None:
+                    hosts.append(current)
+                aliases = [a for a in val.split() if a != "*"]
+                if not aliases:
+                    current = None
+                    continue
+                current = {
+                    "alias": aliases[0],
+                    "aliases": aliases,
+                    "hostname": "",
+                    "user": "",
+                    "port": 22,
+                    "identity_file": "",
+                }
+            elif current is not None:
+                if key == "hostname":
+                    current["hostname"] = val
+                elif key == "user":
+                    current["user"] = val
+                elif key == "port":
+                    try:
+                        current["port"] = int(val)
+                    except ValueError:
+                        current["port"] = val
+                elif key == "identityfile":
+                    current["identity_file"] = val
+
+        if current is not None:
+            hosts.append(current)
+
+    _parse_file(config_path)
 
     for h in hosts:
-        h["pub_exists"] = _pub_exists(base, str(h["alias"]), str(h["user"]), str(h["hostname"]))
+        h["pub_exists"] = _pub_exists(
+            base,
+            str(h["alias"]),
+            str(h["user"]),
+            str(h["hostname"]),
+            str(h["identity_file"]),
+        )
     return hosts
 
 
