@@ -10,10 +10,10 @@ from pathlib import Path
 
 from .approve import choose
 from .keepassxc import KeePassXCError, connect_associated
-from .runner import PolicyError, redact, run_with_secrets
+from .runner import OUTPUT_LIMIT, PolicyError, redact, run_with_secrets
 from .server import find_entries
 
-VAULT_PUT_PATH = Path("/Users/spongebob/.local/bin/vault-put")
+VAULT_PUT_PATH = Path.home() / ".local" / "bin" / "vault-put"
 SSH_BIN = "/usr/bin/ssh"
 
 
@@ -184,20 +184,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
     res = run_with_secrets(cmd, env_map, cwd=args.cwd, timeout=args.timeout)
     if args.json:
         print(json.dumps(res, indent=2))
-        return int(res.get("returncode", 1)) if res.get("status") == "ok" else 1
+        return int(res.get("exit_code", 1)) if res.get("status") == "ran" else 1
 
-    if res.get("status") != "ok":
+    if res.get("status") != "ran":
         print(res.get("reason", res.get("status", "error")), file=sys.stderr)
         return 1
     if res.get("stdout"):
         sys.stdout.write(res["stdout"])
     if res.get("stderr"):
         sys.stderr.write(res["stderr"])
-    return int(res.get("returncode", 0))
+    return int(res.get("exit_code", 0))
 
 
 def _cmd_ssh_sudo(args: argparse.Namespace) -> int:
     """Zero-exposure remote sudo broker over SSH BatchMode=yes."""
+    if args.host_alias.startswith("-"):
+        raise ValueError(f"invalid host_alias {args.host_alias!r}: must not start with '-'")
     remote_cmd = list(args.remote_cmd)
     if remote_cmd and remote_cmd[0] == "--":
         remote_cmd = remote_cmd[1:]
@@ -234,18 +236,40 @@ def _cmd_ssh_sudo(args: argparse.Namespace) -> int:
             print("denied by user", file=sys.stderr)
         return 1
 
-    proc = subprocess.run(
-        [SSH_BIN, "-o", "BatchMode=yes", args.host_alias, f"sudo -S -p \"\" -- {quoted_cmd}"],
-        input=f"{secret}\n",
-        text=True,
-        capture_output=True,
-        timeout=args.timeout,
-    )
-    out = redact(proc.stdout or "", [secret])
-    err = redact(proc.stderr or "", [secret])
+    try:
+        proc = subprocess.run(
+            [SSH_BIN, "-o", "BatchMode=yes", "--", args.host_alias, f"sudo -S -p \"\" -- {quoted_cmd}"],
+            input=f"{secret}\n",
+            text=True,
+            capture_output=True,
+            timeout=args.timeout,
+        )
+    except subprocess.TimeoutExpired:
+        if args.json:
+            print(json.dumps({"status": "timeout"}))
+        else:
+            print("timeout", file=sys.stderr)
+        return 1
+
+    raw_out = proc.stdout or ""
+    raw_err = proc.stderr or ""
+    truncated = len(raw_out) > OUTPUT_LIMIT or len(raw_err) > OUTPUT_LIMIT
+    out = redact(raw_out[:OUTPUT_LIMIT], [secret])
+    err = redact(raw_err[:OUTPUT_LIMIT], [secret])
 
     if args.json:
-        print(json.dumps({"status": "ok", "returncode": proc.returncode, "stdout": out, "stderr": err}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "status": "ran",
+                    "exit_code": proc.returncode,
+                    "stdout": out,
+                    "stderr": err,
+                    "truncated": truncated,
+                },
+                indent=2,
+            )
+        )
         return proc.returncode
 
     if out:

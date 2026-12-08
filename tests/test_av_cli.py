@@ -78,9 +78,6 @@ def test_av_ssh_list(tmp_path, monkeypatch, capsys):
         "  User ubuntu\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(av_cli, "parse_ssh_config", lambda ssh_dir_arg=None: av_cli.parse_ssh_config.__wrapped__(ssh_dir) if hasattr(av_cli.parse_ssh_config, "__wrapped__") else None)
-    # Restore and call parse_ssh_config directly with tmp_path/.ssh, plus monkeypatch Path.home()
-    monkeypatch.undo()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
     rc = av_cli.main(["ssh-list", "--json"])
@@ -117,7 +114,7 @@ def test_av_run_forwarding(monkeypatch, capsys):
         captured["env"] = env
         captured["cwd"] = cwd
         captured["timeout"] = timeout
-        return {"status": "ok", "returncode": 0, "stdout": "hello\n", "stderr": ""}
+        return {"status": "ran", "exit_code": 0, "stdout": "hello\n", "stderr": "", "truncated": False}
 
     monkeypatch.setattr(av_cli, "run_with_secrets", fake_run)
     rc = av_cli.main([
@@ -133,6 +130,32 @@ def test_av_run_forwarding(monkeypatch, capsys):
     assert captured["cwd"] == "/tmp"
     assert captured["timeout"] == 30.0
     assert capsys.readouterr().out == "hello\n"
+
+
+def test_av_run_exit_code_json_and_flags(monkeypatch, capsys):
+    captured = {}
+
+    def fake_run(argv, env, cwd=None, timeout=120):
+        captured["argv"] = argv
+        return {"status": "ran", "exit_code": 7, "stdout": "out\n", "stderr": "err\n", "truncated": False}
+
+    monkeypatch.setattr(av_cli, "run_with_secrets", fake_run)
+    rc = av_cli.main([
+        "run",
+        "--env", "TOK=url:https://api.example.com",
+        "--json",
+        "--", "curl", "-s", "-H", "Authorization: Bearer x",
+    ])
+    assert rc == 7
+    assert captured["argv"] == ["curl", "-s", "-H", "Authorization: Bearer x"]
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ran"
+    assert out["exit_code"] == 7
+
+    monkeypatch.setattr(av_cli, "run_with_secrets", lambda *a, **kw: {"status": "denied"})
+    rc_denied = av_cli.main(["run", "--env", "TOK=entry:u1", "--json", "--", "echo", "hi"])
+    assert rc_denied == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "denied"
 
 
 def test_av_ssh_sudo_approved_and_redacted(monkeypatch, capsys):
@@ -165,8 +188,8 @@ def test_av_ssh_sudo_approved_and_redacted(monkeypatch, capsys):
     assert "prod-sudo" in prompts[0]
 
     cmd, kwargs = ssh_calls[0]
-    assert cmd[:4] == ["/usr/bin/ssh", "-o", "BatchMode=yes", "prod-box"]
-    assert 'sudo -S -p "" -- systemctl restart nginx' in cmd[4]
+    assert cmd[:5] == ["/usr/bin/ssh", "-o", "BatchMode=yes", "--", "prod-box"]
+    assert 'sudo -S -p "" -- systemctl restart nginx' in cmd[5]
     assert secret not in " ".join(cmd)
     assert kwargs["input"] == f"{secret}\n"
 
@@ -198,6 +221,39 @@ def test_av_ssh_sudo_denied_missing_ambiguous(monkeypatch, capsys):
         lambda: (_DummyConn(found=[{"name": "a", "password": "1"}, {"name": "a", "password": "2"}]), {}),
     )
     assert av_cli.main(["ssh-sudo", "prod-box", "--entry", "a", "--", "id"]) == 1
+
+    # Leading '-' host_alias rejected
+    assert av_cli.main(["ssh-sudo", "--entry", "a", "--", "-oProxyCommand=evil", "--", "id"]) == 1
+
+
+def test_av_ssh_sudo_json_and_timeout(monkeypatch, capsys):
+    monkeypatch.setattr(
+        av_cli,
+        "connect_associated",
+        lambda: (_DummyConn(found=[{"name": "prod-sudo", "uuid": "u-1", "password": "pw"}]), {}),
+    )
+    monkeypatch.setattr(av_cli, "choose", lambda text, opts: "allow")
+    monkeypatch.setattr(
+        av_cli.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout="ok\n", stderr=""),
+    )
+    rc = av_cli.main(["ssh-sudo", "prod-box", "--entry", "prod-sudo", "--json", "--", "id"])
+    assert rc == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ran"
+    assert out["exit_code"] == 2
+    assert out["truncated"] is False
+
+    def raise_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    monkeypatch.setattr(av_cli.subprocess, "run", raise_timeout)
+    assert av_cli.main(["ssh-sudo", "prod-box", "--entry", "prod-sudo", "--", "sleep", "10"]) == 1
+    assert "timeout" in capsys.readouterr().err
+
+    assert av_cli.main(["ssh-sudo", "prod-box", "--entry", "prod-sudo", "--json", "--", "sleep", "10"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"status": "timeout"}
 
 
 def test_av_put_delegation(monkeypatch, tmp_path):
