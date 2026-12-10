@@ -91,7 +91,16 @@ if [[ "$FORCE" -eq 0 ]] && [[ "$SHA" == "$LAST_REMOTE_SHA" ]]; then
   exit 0
 fi
 
-SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new"
+CTL_DIR=$(mktemp -d /tmp/vb.XXXXXX)
+chmod 700 "$CTL_DIR"
+CTL_SOCK="$CTL_DIR/s"
+cleanup_ctl() {
+  /usr/bin/ssh -S "$CTL_SOCK" -O exit "$REMOTE_HOST" >/dev/null 2>&1 || true
+  rm -rf "$CTL_DIR"
+}
+trap cleanup_ctl EXIT
+
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath=$CTL_SOCK -o ControlPersist=15"
 if ! /usr/bin/ssh $SSH_OPTS "$REMOTE_HOST" "mkdir -p '$REMOTE_DIR/backups' && chmod 700 \"\$(dirname '$REMOTE_DIR')\" '$REMOTE_DIR' '$REMOTE_DIR/backups'" >/dev/null 2>&1; then
   echo "$(date -Iseconds) [skip] remote sync skipped (vault locked or host unreachable)"
   exit 0
