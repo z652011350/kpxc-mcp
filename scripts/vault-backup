@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+DB="${AGENT_VAULT_DB:-$HOME/.local/share/agent-vault/dev.kdbx}"
+BACKUP_DIR="${AGENT_VAULT_BACKUP_DIR:-$HOME/.local/share/agent-vault/backups}"
+STATE_DIR="${AGENT_VAULT_STATE_DIR:-$HOME/.local/state/agent-vault}"
+KEEP_COUNT="${AGENT_VAULT_KEEP_COUNT:-30}"
+REMOTE_HOST="${AGENT_VAULT_REMOTE_HOST:-curtain-tx}"
+REMOTE_DIR="${AGENT_VAULT_REMOTE_DIR:-/root/.agent-vault-backups/mac-pro}"
+
+FORCE=0
+NO_REMOTE=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --force)
+      FORCE=1
+      shift
+      ;;
+    --no-remote)
+      NO_REMOTE=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: vault-backup [--force] [--no-remote]"
+      exit 0
+      ;;
+    *)
+      echo "vault-backup: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ ! -f "$DB" ]]; then
+  echo "vault-backup: database not found: $DB" >&2
+  exit 1
+fi
+
+SIZE=$(wc -c < "$DB" | tr -d ' ')
+if (( SIZE < 512 )); then
+  echo "vault-backup: refusing backup, database too small (${SIZE} bytes): $DB" >&2
+  exit 1
+fi
+
+MAGIC=$(/usr/bin/xxd -p -l 4 "$DB")
+if [[ "$MAGIC" != "03d9a29a" ]]; then
+  echo "vault-backup: refusing backup, invalid KDBX magic header ($MAGIC): $DB" >&2
+  exit 1
+fi
+
+mkdir -p -m 700 "$BACKUP_DIR" "$STATE_DIR"
+chmod 700 "$BACKUP_DIR" "$STATE_DIR"
+
+SHA=$(/usr/bin/shasum -a 256 "$DB" | awk '{print $1}')
+LAST_SHA=""
+if [[ -f "$STATE_DIR/last_backup.sha256" ]]; then
+  LAST_SHA=$(tr -d '[:space:]' < "$STATE_DIR/last_backup.sha256")
+fi
+
+if [[ "$FORCE" -eq 1 ]] || [[ "$SHA" != "$LAST_SHA" ]] || ! compgen -G "$BACKUP_DIR/dev-*.kdbx" >/dev/null; then
+  SNAP="$BACKUP_DIR/dev-$(date +%Y%m%d-%H%M%S).kdbx"
+  cp "$DB" "$SNAP"
+  chmod 600 "$SNAP"
+  printf '%s\n' "$SHA" > "$STATE_DIR/last_backup.sha256"
+  chmod 600 "$STATE_DIR/last_backup.sha256"
+  echo "$(date -Iseconds) [ok] local snapshot: $SNAP ($SHA)"
+
+  i=0
+  while IFS= read -r old_snap; do
+    i=$((i + 1))
+    if (( i > KEEP_COUNT )); then
+      rm -f "$old_snap"
+    fi
+  done < <(ls -1t "$BACKUP_DIR"/dev-*.kdbx 2>/dev/null || true)
+else
+  echo "$(date -Iseconds) [ok] local backup already up to date ($SHA)"
+fi
+
+if [[ "$NO_REMOTE" -eq 1 ]] || [[ -z "$REMOTE_HOST" ]]; then
+  exit 0
+fi
+
+LAST_REMOTE_SHA=""
+if [[ -f "$STATE_DIR/last_remote_sync.sha256" ]]; then
+  LAST_REMOTE_SHA=$(tr -d '[:space:]' < "$STATE_DIR/last_remote_sync.sha256")
+fi
+
+if [[ "$FORCE" -eq 0 ]] && [[ "$SHA" == "$LAST_REMOTE_SHA" ]]; then
+  echo "$(date -Iseconds) [ok] remote backup already up to date ($SHA)"
+  exit 0
+fi
+
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new"
+if ! /usr/bin/ssh $SSH_OPTS "$REMOTE_HOST" "mkdir -p -m 700 '$REMOTE_DIR/backups'" >/dev/null 2>&1; then
+  echo "$(date -Iseconds) [skip] remote sync skipped (vault locked or host unreachable)"
+  exit 0
+fi
+
+/usr/bin/rsync -az --chmod=D700,F600 -e "/usr/bin/ssh $SSH_OPTS" \
+  "$DB" "$REMOTE_HOST:$REMOTE_DIR/dev.kdbx"
+/usr/bin/rsync -az --delete --chmod=D700,F600 -e "/usr/bin/ssh $SSH_OPTS" \
+  "$BACKUP_DIR/" "$REMOTE_HOST:$REMOTE_DIR/backups/"
+
+printf '%s\n' "$SHA" > "$STATE_DIR/last_remote_sync.sha256"
+chmod 600 "$STATE_DIR/last_remote_sync.sha256"
+echo "$(date -Iseconds) [ok] synced encrypted vault to $REMOTE_HOST:$REMOTE_DIR ($SHA)"

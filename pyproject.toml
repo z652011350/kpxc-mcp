@@ -13,6 +13,7 @@ license = "GPL-3.0-or-later"
 [project.scripts]
 kpxc-mcp = "kpxc_mcp.__main__:main"
 av = "kpxc_mcp.av_cli:main"
+vault-put = "kpxc_mcp.vault_put:main"
 
 [tool.setuptools]
 packages = ["kpxc_mcp"]
