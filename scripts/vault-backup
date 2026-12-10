@@ -92,14 +92,14 @@ if [[ "$FORCE" -eq 0 ]] && [[ "$SHA" == "$LAST_REMOTE_SHA" ]]; then
 fi
 
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new"
-if ! /usr/bin/ssh $SSH_OPTS "$REMOTE_HOST" "mkdir -p -m 700 '$REMOTE_DIR/backups'" >/dev/null 2>&1; then
+if ! /usr/bin/ssh $SSH_OPTS "$REMOTE_HOST" "mkdir -p '$REMOTE_DIR/backups' && chmod 700 \"\$(dirname '$REMOTE_DIR')\" '$REMOTE_DIR' '$REMOTE_DIR/backups'" >/dev/null 2>&1; then
   echo "$(date -Iseconds) [skip] remote sync skipped (vault locked or host unreachable)"
   exit 0
 fi
 
-/usr/bin/rsync -az --chmod=D700,F600 -e "/usr/bin/ssh $SSH_OPTS" \
+/usr/bin/rsync -az -e "/usr/bin/ssh $SSH_OPTS" \
   "$DB" "$REMOTE_HOST:$REMOTE_DIR/dev.kdbx"
-/usr/bin/rsync -az --delete --chmod=D700,F600 -e "/usr/bin/ssh $SSH_OPTS" \
+/usr/bin/rsync -az --delete -e "/usr/bin/ssh $SSH_OPTS" \
   "$BACKUP_DIR/" "$REMOTE_HOST:$REMOTE_DIR/backups/"
 
 printf '%s\n' "$SHA" > "$STATE_DIR/last_remote_sync.sha256"
